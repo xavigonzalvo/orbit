@@ -41,9 +41,21 @@ if [ -L "$module_dir/vmlinuz" ] && [ ! -e "$module_dir/vmlinuz" ]; then
 fi
 depmod -b "$scratch/kernel" "$release"
 
-mkdir -p root/bin root/sbin root/etc root/dev root/proc root/sys root/lib/modules root/usr/bin
+mkdir -p root/bin root/sbin root/etc root/dev root/proc root/sys root/lib/modules root/usr/bin root/usr/share/orbit
+mkdir -p root/home/orbit/Documents
+cat > root/home/orbit/Documents/Welcome.txt <<'WELCOME'
+Welcome to Orbit.
+
+Drag a title bar to move a window. Drag its lower-right
+corner to resize it. Open or restore apps from the
+taskbar, and open the power menu to restart or shut down.
+
+Notes is available for a quick draft during this session.
+WELCOME
 cp /bin/busybox.static root/bin/busybox
-for applet in sh mount insmod sleep; do
+for applet in sh mount insmod sleep \
+    cat clear cp date df du echo env find grep head id less ls mkdir mv ps pwd \
+    rm sort tail touch uname vi wc; do
     ln -s busybox "root/bin/$applet"
 done
 for applet in init reboot poweroff; do
@@ -53,7 +65,7 @@ install -m 0755 /usr/local/share/orbit/init root/init
 install -m 0755 /usr/local/share/orbit/start-ui root/usr/bin/start-ui
 install -m 0644 /usr/local/share/orbit/inittab root/etc/inittab
 
-for module in virtio_gpu virtio_input evdev; do
+for module in virtio_gpu virtio_input evdev xhci_pci usbhid hid_generic; do
     modprobe -d "$scratch/kernel" -S "$release" --show-depends "$module"
 done > module-dependencies
 awk '/^insmod / && !seen[$2]++ { print $2 }' module-dependencies > module-files
@@ -72,8 +84,10 @@ done < module-files > root/etc/orbit-modules
 
 cp -R /orbit-ui ui
 make -C ui clean
-make -C ui CFLAGS="-O2 -Wall -Wextra" LDFLAGS="-static"
+make -C ui CFLAGS="-O2 -Wall -Wextra" LDFLAGS="-static" PKG_CONFIG_FLAGS="--static"
 install -m 0755 ui/orbit-ui root/usr/bin/orbit-ui
+install -m 0644 /usr/share/fonts/dejavu/DejaVuSansMono.ttf root/usr/share/orbit/
+install -m 0644 /usr/local/share/orbit/licenses/* root/usr/share/orbit/
 
 # Linux opens this node before /init can mount devtmpfs.
 mknod -m 0600 root/dev/console c 5 1

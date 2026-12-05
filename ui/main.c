@@ -1,262 +1,46 @@
 #define _POSIX_C_SOURCE 200809L
+#include "desktop.h"
+#include "terminal.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-
-#ifdef __linux__
-#include <ctype.h>
-#include <dirent.h>
-#include <fcntl.h>
-#include <linux/fb.h>
-#include <linux/input.h>
-#include <poll.h>
-#include <signal.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-
-enum { WIDTH = 640, HEIGHT = 480 };
-enum { HOME, INFO, CONFIRM, FAILED };
-enum { UP, DOWN, NEXT, BACK, ACTIVATE };
-enum { INFO_ACTION, RESTART_ACTION, SHUTDOWN_ACTION };
-
-struct rect { int x, y, w, h; };
-struct ui {
-    int page, focus, action;
-    int pointer_x, pointer_y;
-    bool pointer_visible, pointer_inside;
-};
-
-static uint32_t pixels[HEIGHT][WIDTH];
-static const struct rect cards[] = {{70, 171, 500, 58}, {70, 241, 500, 58}, {70, 311, 500, 58}};
-static const struct rect info_buttons[] = {{70, 332, 152, 45}};
-static const struct rect dialog_buttons[] = {{70, 289, 138, 45}, {222, 289, 176, 45}};
-static const char *const names[] = {"System info", "Restart", "Shut down"};
-static const char *const descriptions[] = {
-    "Build, uptime and memory", "Reboot the virtual machine", "Power off the virtual machine"
-};
-
-/* The interface uses a small, original 5-by-7 bitmap alphabet. */
-static const uint8_t letters[][7] = {
-    {14,17,17,31,17,17,17},{30,17,17,30,17,17,30},{14,17,16,16,16,17,14},
-    {30,17,17,17,17,17,30},{31,16,16,30,16,16,31},{31,16,16,30,16,16,16},
-    {14,17,16,23,17,17,15},{17,17,17,31,17,17,17},{14,4,4,4,4,4,14},
-    {7,2,2,2,2,18,12},{17,18,20,24,20,18,17},{16,16,16,16,16,16,31},
-    {17,27,21,21,17,17,17},{17,25,21,19,17,17,17},{14,17,17,17,17,17,14},
-    {30,17,17,30,16,16,16},{14,17,17,17,21,18,13},{30,17,17,30,20,18,17},
-    {15,16,16,14,1,1,30},{31,4,4,4,4,4,4},{17,17,17,17,17,17,14},
-    {17,17,17,17,17,10,4},{17,17,17,21,21,27,17},{17,17,10,4,10,17,17},
-    {17,17,10,4,4,4,4},{31,1,2,4,8,16,31}
-};
-static const uint8_t digits[][7] = {
-    {14,17,19,21,25,17,14},{4,12,4,4,4,4,14},{14,17,1,2,4,8,31},
-    {30,1,1,14,1,1,30},{2,6,10,18,31,2,2},{31,16,16,30,1,1,30},
-    {14,16,16,30,17,17,14},{31,1,2,4,8,8,8},{14,17,17,14,17,17,14},
-    {14,17,17,15,1,1,14}
-};
-
-static void fill(struct rect r, uint32_t color)
-{
-    for (int y = r.y < 0 ? 0 : r.y; y < r.y + r.h && y < HEIGHT; y++)
-        for (int x = r.x < 0 ? 0 : r.x; x < r.x + r.w && x < WIDTH; x++)
-            pixels[y][x] = color;
-}
-
-static unsigned int glyph(char c, int row)
-{
-    if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-    if (c >= 'A' && c <= 'Z') return letters[c - 'A'][row];
-    if (c >= '0' && c <= '9') return digits[c - '0'][row];
-    if (c == '-') return row == 3 ? 14 : 0;
-    if (c == '.') return row == 6 ? 4 : 0;
-    if (c == ':') return row == 2 || row == 5 ? 4 : 0;
-    if (c == '/') return 1U << (row * 4 / 6);
-    return 0;
-}
-
-static void label(int x, int y, int scale, uint32_t color, const char *value)
-{
-    for (; *value && x < WIDTH; value++, x += 6 * scale) {
-        for (int row = 0; row < 7; row++) {
-            unsigned int bits = glyph(*value, row);
-            for (int col = 0; col < 5; col++)
-                if (bits & (16U >> col))
-                    fill((struct rect){x + col * scale, y + row * scale, scale, scale}, color);
-        }
-    }
-}
-
-static bool contains(struct rect r, int x, int y)
-{
-    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-}
-
-static int choices(const struct ui *ui)
-{
-    if (ui->page == HOME) return 3;
-    return ui->page == CONFIRM ? 2 : 1;
-}
-
-static void control(struct rect r, bool focus, const char *title, const char *detail)
-{
-    const uint32_t border = focus ? 0x70e1bf : 0x294150;
-    fill(r, border);
-    fill((struct rect){r.x + 2, r.y + 2, r.w - 4, r.h - 4}, focus ? 0x244943 : 0x182c3a);
-    label(r.x + 17, r.y + (detail ? 10 : 16), 2, 0xf1f7ef, title);
-    if (detail) label(r.x + 17, r.y + 36, 1, 0xb6cacf, detail);
-}
-
-static void render(const struct ui *ui)
-{
-    fill((struct rect){0, 0, WIDTH, HEIGHT}, 0x101f2b);
-    fill((struct rect){70, 53, 20, 4}, 0x70e1bf);
-    fill((struct rect){70, 60, 14, 4}, 0x70e1bf);
-    fill((struct rect){70, 67, 8, 4}, 0x70e1bf);
-    label(102, 54, 2, 0x70e1bf, "Orbit");
-    fill((struct rect){70, 85, 500, 1}, 0x294150);
-
-    if (ui->page == HOME) {
-        label(70, 114, 4, 0xf1f7ef, "Home");
-        for (int i = 0; i < 3; i++)
-            control(cards[i], ui->focus == i, names[i], descriptions[i]);
-    } else if (ui->page == INFO) {
-        char uptime[40] = "Unavailable";
-        char memory[40] = "Unavailable";
-        double seconds;
-        unsigned long available_kib;
-        FILE *file = fopen("/proc/uptime", "r");
-        if (file) {
-            if (fscanf(file, "%lf", &seconds) == 1)
-                snprintf(uptime, sizeof uptime, "%lu seconds", (unsigned long)seconds);
-            fclose(file);
-        }
-        file = fopen("/proc/meminfo", "r");
-        if (file) {
-            char line[128];
-            while (fgets(line, sizeof line, file)) {
-                if (sscanf(line, "MemAvailable: %lu", &available_kib) == 1) {
-                    snprintf(memory, sizeof memory, "%lu MiB", available_kib / 1024);
-                    break;
-                }
-            }
-            fclose(file);
-        }
-        label(70, 114, 4, 0xf1f7ef, "System info");
-        fill((struct rect){70, 171, 500, 142}, 0x182c3a);
-        label(89, 192, 2, 0xb6cacf, "Build");
-        label(302, 192, 2, 0xf1f7ef, "0.1.0");
-        label(89, 229, 2, 0xb6cacf, "Uptime");
-        label(302, 229, 2, 0xf1f7ef, uptime);
-        label(89, 266, 2, 0xb6cacf, "Memory free");
-        label(302, 266, 2, 0xf1f7ef, memory);
-        control(info_buttons[0], true, "Back", NULL);
-    } else {
-        label(70, 114, 4, 0xf1f7ef, ui->page == FAILED ? "Action failed" : names[ui->action]);
-        fill((struct rect){70, 171, 500, 94}, 0x182c3a);
-        label(89, 197, 2, 0xf1f7ef, ui->page == FAILED ? "Power command failed." : descriptions[ui->action]);
-        if (ui->page == CONFIRM) {
-            control(dialog_buttons[0], ui->focus == 0, "Cancel", NULL);
-            control(dialog_buttons[1], ui->focus == 1, names[ui->action], NULL);
-        } else control(dialog_buttons[0], true, "Back", NULL);
-    }
-
-    fill((struct rect){70, 402, 500, 1}, 0x294150);
-    label(70, 423, 1, 0xb6cacf, "ARROWS / TAB TO MOVE      ENTER TO SELECT      ESC TO GO BACK");
-    if (ui->pointer_visible && ui->pointer_inside) {
-        for (int row = 0; row < 12; row++) {
-            int width = row < 9 ? 1 + row / 2 : 3;
-            fill((struct rect){ui->pointer_x, ui->pointer_y + row, width + 2, 1}, 0x101f2b);
-            fill((struct rect){ui->pointer_x + 1, ui->pointer_y + row, width, 1}, 0xf1f7ef);
-        }
-    }
-}
-
-#ifdef __linux__
-static bool power_command(int action)
-{
-    const char *path = action == RESTART_ACTION ? "/sbin/reboot" : "/sbin/poweroff";
-    pid_t child = fork();
-    if (child == 0) {
-        execl(path, path, (char *)NULL);
-        _exit(127);
-    }
-    int status;
-    return child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
-}
-#else
-static bool power_command(int action) { (void)action; return false; }
-#endif
-
-static void dispatch(struct ui *ui, int event)
-{
-    if (event == BACK) {
-        if (ui->page != HOME) {
-            ui->page = HOME;
-            ui->focus = ui->action;
-        }
-    } else if (event == ACTIVATE) {
-        if (ui->page == HOME) {
-            ui->action = ui->focus;
-            ui->page = ui->action == INFO_ACTION ? INFO : CONFIRM;
-            ui->focus = 0;
-        } else if (ui->page == CONFIRM && ui->focus == 1) {
-            if (!power_command(ui->action)) {
-                ui->page = FAILED;
-                ui->focus = 0;
-            }
-        } else dispatch(ui, BACK);
-    } else {
-        int count = choices(ui);
-        ui->focus = (ui->focus + count + (event == UP ? -1 : 1)) % count;
-    }
-}
-
-static void click(struct ui *ui)
-{
-    if (!ui->pointer_inside) return;
-    const struct rect *buttons = ui->page == HOME ? cards : info_buttons;
-    if (ui->page == CONFIRM || ui->page == FAILED) buttons = dialog_buttons;
-
-    for (int i = 0; i < choices(ui); i++) {
-        if (contains(buttons[i], ui->pointer_x, ui->pointer_y)) {
-            ui->focus = i;
-            dispatch(ui, ACTIVATE);
-            return;
-        }
-    }
-}
 
 #ifndef __linux__
-/* Host preview and a smoke test for navigation without Linux device headers. */
+static uint32_t pixels[DESKTOP_HEIGHT][DESKTOP_WIDTH];
+/* Render the initial desktop as a PPM image on hosts without Linux devices. */
 int main(void)
 {
-    struct ui ui = {0};
-    dispatch(&ui, DOWN);
-    dispatch(&ui, ACTIVATE);
-    if (ui.page != CONFIRM || ui.action != RESTART_ACTION || ui.focus != 0) return 1;
-    dispatch(&ui, ACTIVATE);
-    if (ui.page != HOME || ui.focus != RESTART_ACTION) return 1;
-    ui.pointer_x = 90;
-    ui.pointer_y = 190;
-    ui.pointer_inside = true;
-    click(&ui);
-    if (ui.page != INFO) return 1;
-    dispatch(&ui, BACK);
-    render(&ui);
-    printf("P6\n%d %d\n255\n", WIDTH, HEIGHT);
-    for (int y = 0; y < HEIGHT; y++)
-        for (int x = 0; x < WIDTH; x++) {
+    if (!desktop_renderer_open(DESKTOP_WIDTH, DESKTOP_HEIGHT)) return 1;
+    Desktop desktop;
+    desktop_init(&desktop);
+    desktop_render(&desktop, pixels[0]);
+    printf("P6\n%d %d\n255\n", DESKTOP_WIDTH, DESKTOP_HEIGHT);
+    for (int y = 0; y < DESKTOP_HEIGHT; y++)
+        for (int x = 0; x < DESKTOP_WIDTH; x++) {
             uint32_t rgb = pixels[y][x];
             const unsigned char bytes[] = {rgb >> 16, rgb >> 8, rgb};
             if (fwrite(bytes, sizeof bytes, 1, stdout) != 1) return 1;
         }
+    desktop_renderer_close();
     return fflush(stdout) != 0;
 }
 #else
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fb.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
 struct screen {
     struct fb_var_screeninfo var;
     struct fb_fix_screeninfo fixed;
@@ -297,14 +81,17 @@ static bool open_screen(struct screen *screen)
     if (screen->mapping == MAP_FAILED) { perror("framebuffer mmap"); return false; }
 
     screen->w = var->xres;
-    screen->h = (uint64_t)screen->w * HEIGHT / WIDTH;
+    screen->h = (uint64_t)screen->w * DESKTOP_HEIGHT / DESKTOP_WIDTH;
     if (screen->h > (int)var->yres) {
         screen->h = var->yres;
-        screen->w = (uint64_t)screen->h * WIDTH / HEIGHT;
+        screen->w = (uint64_t)screen->h * DESKTOP_WIDTH / DESKTOP_HEIGHT;
     }
     screen->x = (var->xres - screen->w) / 2;
     screen->y = (var->yres - screen->h) / 2;
-    return screen->w > 0 && screen->h > 0;
+    if (screen->w > 0 && screen->h > 0) return true;
+    munmap(screen->mapping, screen->fixed.smem_len);
+    fputs("Invalid desktop viewport\n", stderr);
+    return false;
 }
 
 static uint32_t channel(uint32_t value, struct fb_bitfield field)
@@ -313,16 +100,27 @@ static uint32_t channel(uint32_t value, struct fb_bitfield field)
     return (value * ((1U << field.length) - 1) / 255) << field.offset;
 }
 
-static void present(const struct screen *screen)
+static void present(const struct screen *screen, const uint32_t *pixels)
 {
     const struct fb_var_screeninfo *var = &screen->var;
+    bool direct = screen->bytes == 4 && var->red.offset == 16 && var->red.length == 8 &&
+                  var->green.offset == 8 && var->green.length == 8 &&
+                  var->blue.offset == 0 && var->blue.length == 8 && !var->transp.length;
+    if (direct && screen->w == (int)var->xres && screen->h == (int)var->yres) {
+        size_t line_bytes = (size_t)screen->w * sizeof *pixels;
+        for (int y = 0; y < screen->h; y++) {
+            unsigned char *row = screen->mapping + (size_t)(y + var->yoffset) * screen->fixed.line_length;
+            memcpy(row + (size_t)var->xoffset * sizeof *pixels, pixels + (size_t)y * screen->w, line_bytes);
+        }
+        return;
+    }
     for (int y = 0; y < (int)var->yres; y++) {
         unsigned char *row = screen->mapping + (size_t)(y + var->yoffset) * screen->fixed.line_length;
         for (int x = 0; x < (int)var->xres; x++) {
-            uint32_t rgb = 0x101f2b;
+            uint32_t rgb = 0x111827;
             if (x >= screen->x && x < screen->x + screen->w &&
                 y >= screen->y && y < screen->y + screen->h)
-                rgb = pixels[(y - screen->y) * HEIGHT / screen->h][(x - screen->x) * WIDTH / screen->w];
+                rgb = pixels[(size_t)(y - screen->y) * screen->w + x - screen->x];
             uint32_t color = channel((rgb >> 16) & 255, var->red)
                            | channel((rgb >> 8) & 255, var->green)
                            | channel(rgb & 255, var->blue)
@@ -333,8 +131,18 @@ static void present(const struct screen *screen)
     }
 }
 
-enum { MAX_INPUTS = 32 };
-struct input { struct input_absinfo abs_x, abs_y; };
+enum {
+    MAX_INPUTS = 32, EVENTS_PER_DEVICE = 64, FRAME_INTERVAL_MS = 16, REFRESH_INTERVAL_MS = 1000,
+    SHIFT_LEFT = 1 << 0, SHIFT_RIGHT = 1 << 1,
+    ALT_LEFT = 1 << 2, ALT_RIGHT = 1 << 3, CTRL_LEFT = 1 << 4, CTRL_RIGHT = 1 << 5,
+    SHIFT_MASK = SHIFT_LEFT | SHIFT_RIGHT, ALT_MASK = ALT_LEFT | ALT_RIGHT,
+    CTRL_MASK = CTRL_LEFT | CTRL_RIGHT
+};
+struct input {
+    struct input_absinfo abs_x, abs_y;
+    unsigned modifiers;
+    bool left, suppress_left, dropped;
+};
 
 static int open_inputs(struct pollfd *polls, struct input *inputs)
 {
@@ -350,94 +158,283 @@ static int open_inputs(struct pollfd *polls, struct input *inputs)
         if (fd < 0) continue;
         polls[count] = (struct pollfd){.fd = fd, .events = POLLIN};
         inputs[count] = (struct input){0};
-        ioctl(fd, EVIOCGABS(ABS_X), &inputs[count].abs_x);
-        ioctl(fd, EVIOCGABS(ABS_Y), &inputs[count].abs_y);
+        /* Linux ioctl request codes are 32 bits, and musl takes a signed int. */
+        ioctl(fd, (int)EVIOCGABS(ABS_X), &inputs[count].abs_x);
+        ioctl(fd, (int)EVIOCGABS(ABS_Y), &inputs[count].abs_y);
         count++;
     }
     closedir(dir);
     return count;
 }
 
-static int key_action(unsigned short key)
-{
-    switch (key) {
-    case KEY_UP: case KEY_LEFT: return UP;
-    case KEY_DOWN: case KEY_RIGHT: return DOWN;
-    case KEY_TAB: return NEXT;
-    case KEY_ESC: case KEY_BACKSPACE: return BACK;
-    case KEY_ENTER: case KEY_KPENTER: case KEY_SPACE: return ACTIVATE;
-    default: return -1;
-    }
-}
+struct controls {
+    int x, y;
+    unsigned modifiers;
+    bool left, moved;
+};
 
-static int bound(int value, int maximum)
+static int bound(int64_t value, int maximum)
 {
     if (value < 0) return 0;
-    return value < maximum ? value : maximum - 1;
+    return value < maximum ? (int)value : maximum - 1;
 }
 
 static int absolute_position(const struct input_absinfo *axis, int value, int size)
 {
     int64_t span = (int64_t)axis->maximum - axis->minimum;
     if (span <= 0) return 0;
-    return (int)(((int64_t)value - axis->minimum) * (size - 1) / span);
+    int64_t offset = (int64_t)value - axis->minimum;
+    if (offset <= 0) return 0;
+    if (offset >= span) return size - 1;
+    return (int)(offset * (size - 1) / span);
 }
 
-static void process_input(struct ui *ui, const struct screen *screen, const struct input *input,
-                          const struct input_event *event, int *px, int *py)
+static int project_axis(int point, int origin, int length, int desktop_length)
 {
-    if (event->type == EV_KEY && event->code != BTN_LEFT) {
-        int action = key_action(event->code);
-        if (action >= 0 && (event->value == 1 || (event->value == 2 && (action == UP || action == DOWN))))
-            dispatch(ui, action);
-        return;
+    int offset = point - origin;
+    if (offset < 0) return -1;
+    if (offset >= length) return desktop_length;
+    return (int)((int64_t)offset * desktop_length / length);
+}
+
+static void send_pointer(Desktop *desktop, const struct screen *screen, struct controls *controls)
+{
+    int x = project_axis(controls->x, screen->x, screen->w, DESKTOP_WIDTH);
+    int y = project_axis(controls->y, screen->y, screen->h, DESKTOP_HEIGHT);
+    desktop_pointer(desktop, x, y, controls->left);
+    controls->moved = false;
+}
+
+static unsigned modifier_key(unsigned code)
+{
+    switch (code) {
+    case KEY_LEFTSHIFT: return SHIFT_LEFT;
+    case KEY_RIGHTSHIFT: return SHIFT_RIGHT;
+    case KEY_LEFTALT: return ALT_LEFT;
+    case KEY_RIGHTALT: return ALT_RIGHT;
+    case KEY_LEFTCTRL: return CTRL_LEFT;
+    case KEY_RIGHTCTRL: return CTRL_RIGHT;
+    default: return 0;
+    }
+}
+
+static bool button_down(const unsigned char *state, unsigned code)
+{
+    return (state[code / 8] & (1U << (code % 8))) != 0;
+}
+
+static void sync_keys(struct input *input, int fd)
+{
+    unsigned char state[KEY_MAX / 8 + 1] = {0};
+    (void)ioctl(fd, (int)EVIOCGKEY(sizeof state), state);
+    input->modifiers = 0;
+    static const unsigned modifier_codes[] = {
+        KEY_LEFTSHIFT, KEY_RIGHTSHIFT, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTCTRL, KEY_RIGHTCTRL
+    };
+    for (size_t i = 0; i < sizeof modifier_codes / sizeof modifier_codes[0]; i++) {
+        unsigned code = modifier_codes[i];
+        if (button_down(state, code)) input->modifiers |= modifier_key(code);
     }
 
-    if (event->type == EV_REL && event->code == REL_X) *px += event->value;
-    else if (event->type == EV_REL && event->code == REL_Y) *py += event->value;
-    else if (event->type == EV_ABS && event->code == ABS_X)
-        *px = absolute_position(&input->abs_x, event->value, screen->var.xres);
-    else if (event->type == EV_ABS && event->code == ABS_Y)
-        *py = absolute_position(&input->abs_y, event->value, screen->var.yres);
-    else if (event->type != EV_KEY || event->code != BTN_LEFT || event->value != 1) return;
+    bool down = button_down(state, BTN_LEFT);
+    /* A newly observed held button cannot begin a click or drag. */
+    if (!down) input->suppress_left = false;
+    else if (!input->left) input->suppress_left = true;
+    input->left = down && !input->suppress_left;
+}
 
-    *px = bound(*px, screen->var.xres);
-    *py = bound(*py, screen->var.yres);
-    ui->pointer_visible = true;
-    ui->pointer_inside = contains((struct rect){screen->x, screen->y, screen->w, screen->h}, *px, *py);
-    ui->pointer_x = (*px - screen->x) * WIDTH / screen->w;
-    ui->pointer_y = (*py - screen->y) * HEIGHT / screen->h;
-    if (event->type == EV_KEY) click(ui);
+static bool combine_controls(struct controls *controls, const struct input *inputs, int count)
+{
+    bool previously_left = controls->left;
+    controls->modifiers = 0;
+    controls->left = false;
+    for (int i = 0; i < count; i++) {
+        controls->modifiers |= inputs[i].modifiers;
+        controls->left |= inputs[i].left;
+    }
+    return controls->left != previously_left;
+}
+
+static bool sync_pointer(struct input *input, int fd, const struct screen *screen,
+                         struct controls *controls)
+{
+    bool moved = false;
+    if (ioctl(fd, (int)EVIOCGABS(ABS_X), &input->abs_x) == 0 &&
+        input->abs_x.maximum > input->abs_x.minimum) {
+        controls->x = absolute_position(&input->abs_x, input->abs_x.value, screen->var.xres);
+        moved = true;
+    }
+    if (ioctl(fd, (int)EVIOCGABS(ABS_Y), &input->abs_y) == 0 &&
+        input->abs_y.maximum > input->abs_y.minimum) {
+        controls->y = absolute_position(&input->abs_y, input->abs_y.value, screen->var.yres);
+        moved = true;
+    }
+    return moved;
+}
+
+static bool process_input(Desktop *desktop, const struct screen *screen, struct input *inputs,
+                          int count, int index, int fd, const struct input_event *event,
+                          struct controls *controls)
+{
+    struct input *input = &inputs[index];
+    if (event->type == EV_SYN && event->code == SYN_DROPPED) {
+        input->dropped = true;
+        controls->moved = false;
+        return false;
+    }
+    if (input->dropped) {
+        if (event->type != EV_SYN || event->code != SYN_REPORT) return false;
+        input->dropped = false;
+        sync_keys(input, fd);
+        bool moved = sync_pointer(input, fd, screen, controls);
+        if (!combine_controls(controls, inputs, count) && !moved) return false;
+        send_pointer(desktop, screen, controls);
+        return true;
+    }
+
+    if (event->type == EV_KEY) {
+        if (event->code == BTN_LEFT) {
+            if (event->value == 0) input->suppress_left = false;
+            input->left = event->value != 0 && !input->suppress_left;
+            if (!combine_controls(controls, inputs, count) && !controls->moved) return false;
+            send_pointer(desktop, screen, controls);
+            return true;
+        }
+        unsigned modifier = modifier_key(event->code);
+        if (modifier) {
+            if (event->value) input->modifiers |= modifier;
+            else input->modifiers &= ~modifier;
+            combine_controls(controls, inputs, count);
+        } else if (event->value == 1 || (event->value == 2 && !(controls->modifiers & ALT_MASK))) {
+            desktop_key(desktop, event->code, controls->modifiers & SHIFT_MASK,
+                        controls->modifiers & ALT_MASK, controls->modifiers & CTRL_MASK);
+            return true;
+        }
+    } else if (event->type == EV_REL && event->code == REL_X) {
+        controls->x = bound((int64_t)controls->x + event->value, screen->var.xres);
+        controls->moved = true;
+    } else if (event->type == EV_REL && event->code == REL_Y) {
+        controls->y = bound((int64_t)controls->y + event->value, screen->var.yres);
+        controls->moved = true;
+    } else if (event->type == EV_ABS && event->code == ABS_X) {
+        controls->x = absolute_position(&input->abs_x, event->value, screen->var.xres);
+        controls->moved = true;
+    } else if (event->type == EV_ABS && event->code == ABS_Y) {
+        controls->y = absolute_position(&input->abs_y, event->value, screen->var.yres);
+        controls->moved = true;
+    } else if (event->type == EV_SYN && event->code == SYN_REPORT && controls->moved) {
+        send_pointer(desktop, screen, controls);
+        return true;
+    }
+    return false;
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec time;
+    if (clock_gettime(CLOCK_MONOTONIC, &time) < 0) return 0;
+    return (int64_t)time.tv_sec * 1000 + time.tv_nsec / 1000000;
+}
+
+static bool power_command(enum DesktopPower action)
+{
+    const char *path = action == DESKTOP_POWER_RESTART ? "/sbin/reboot" : "/sbin/poweroff";
+    pid_t child = fork();
+    if (child == 0) {
+        execl(path, path, (char *)NULL);
+        _exit(127);
+    }
+    if (child < 0) return false;
+    int status;
+    pid_t result;
+    do {
+        result = waitpid(child, &status, 0);
+    } while (result < 0 && errno == EINTR);
+    return result == child && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 int main(void)
 {
     struct screen screen = {0};
     if (!open_screen(&screen)) return 1;
-    struct ui ui = {0};
-    struct pollfd polls[MAX_INPUTS];
+    uint32_t *pixels = calloc((size_t)screen.w * screen.h, sizeof *pixels);
+    if (!pixels || !desktop_renderer_open(screen.w, screen.h)) {
+        fputs("Could not initialize Orbit renderer\n", stderr);
+        free(pixels);
+        munmap(screen.mapping, screen.fixed.smem_len);
+        return 1;
+    }
+    fprintf(stderr, "Orbit rendering at %dx%d\n", screen.w, screen.h);
+    Desktop desktop;
+    desktop_init(&desktop);
+    struct pollfd polls[MAX_INPUTS + 1];
     struct input inputs[MAX_INPUTS];
     int count = open_inputs(polls, inputs);
-    int px = screen.var.xres / 2, py = screen.var.yres / 2;
+    struct controls controls = {.x = screen.var.xres / 2, .y = screen.var.yres / 2};
+
+    for (int i = 0; i < count; i++) sync_keys(&inputs[i], polls[i].fd);
+    combine_controls(&controls, inputs, count);
+    bool dirty = true;
+    int64_t frame_due = 0;
+    int64_t refresh_due = 0;
     for (;;) {
-        render(&ui);
-        present(&screen);
-        if (poll(polls, count, 1000) < 0) break;
+        int64_t now = monotonic_ms();
+        if ((dirty && now >= frame_due) || now >= refresh_due) {
+            desktop_render(&desktop, pixels);
+            present(&screen, pixels);
+            now = monotonic_ms();
+            frame_due = now + FRAME_INTERVAL_MS;
+            refresh_due = now + REFRESH_INTERVAL_MS;
+            dirty = false;
+        }
+
+        int timeout = (int)((dirty ? frame_due : refresh_due) - now);
+        int close_timeout = terminal_timeout();
+        if (close_timeout >= 0 && close_timeout < timeout) timeout = close_timeout;
+        polls[count] = (struct pollfd){.fd = terminal_fd(), .events = terminal_events()};
+        int ready = poll(polls, count + 1, timeout);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            perror("input poll");
+            break;
+        }
+
         bool rescan = count == 0;
         for (int i = 0; i < count; i++) {
             if (polls[i].revents & (POLLERR | POLLHUP | POLLNVAL)) rescan = true;
             if (!(polls[i].revents & POLLIN)) continue;
-            struct input_event event;
-            while (read(polls[i].fd, &event, sizeof event) == (ssize_t)sizeof event)
-                process_input(&ui, &screen, &inputs[i], &event, &px, &py);
+            struct input_event events[EVENTS_PER_DEVICE];
+            ssize_t received = read(polls[i].fd, events, sizeof events);
+            for (size_t j = 0; received > 0 && j < (size_t)received / sizeof events[0]; j++)
+                dirty |= process_input(&desktop, &screen, inputs, count, i, polls[i].fd,
+                                       &events[j], &controls);
         }
         if (rescan) {
             for (int i = 0; i < count; i++) close(polls[i].fd);
             count = open_inputs(polls, inputs);
+            for (int i = 0; i < count; i++) sync_keys(&inputs[i], polls[i].fd);
+            if (combine_controls(&controls, inputs, count)) {
+                send_pointer(&desktop, &screen, &controls);
+                dirty = true;
+            }
+        }
+
+        dirty |= terminal_update();
+        enum DesktopPower action = desktop_take_power(&desktop);
+        if (action != DESKTOP_POWER_NONE && !power_command(action)) {
+            desktop_power_failed(&desktop);
+            dirty = true;
         }
     }
-    perror("input poll");
+    terminal_close();
+    /* Normal UI exit completes the same bounded teardown as a window close. */
+    for (int step = 0; step < 4 && terminal_timeout() >= 0; step++) {
+        poll(NULL, 0, terminal_timeout());
+        terminal_update();
+    }
     for (int i = 0; i < count; i++) close(polls[i].fd);
+    desktop_renderer_close();
+    free(pixels);
     munmap(screen.mapping, screen.fixed.smem_len);
     return 1;
 }

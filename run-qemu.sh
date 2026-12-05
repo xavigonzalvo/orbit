@@ -46,8 +46,8 @@ fi
 exec "$qemu" \
     -machine virt -accel "$accel" -cpu max -smp 2 -m 512M \
     -kernel "$boot_dir/Image" -initrd "$boot_dir/rootfs.cpio.gz" \
-    -append 'console=ttyAMA0 quiet loglevel=3' \
-    -device virtio-gpu-pci \
+    -append 'console=ttyAMA0 quiet loglevel=3 vt.global_cursor_default=0 video=Virtual-1:1920x1200' \
+    -device virtio-gpu-pci,xres=1920,yres=1200 \
     -device virtio-keyboard-pci \
     -device virtio-mouse-pci \
     -nic none -monitor none -serial "${QEMU_SERIAL:-stdio}" \
