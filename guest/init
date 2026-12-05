@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+PATH=/sbin:/bin:/usr/bin
+export PATH
+
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+while IFS= read -r module; do
+    insmod "$module"
+done < /etc/orbit-modules
+exec /sbin/init

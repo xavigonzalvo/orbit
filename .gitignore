@@ -1,0 +1,6 @@
+/boot/
+/outputs/
+/work/
+/ui/orbit-ui
+__pycache__/
+.DS_Store

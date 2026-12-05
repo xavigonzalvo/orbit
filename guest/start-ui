@@ -1,0 +1,10 @@
+#!/bin/sh
+
+while [ ! -c /dev/fb0 ] || [ ! -c /dev/input/event0 ] || [ ! -c /dev/input/event1 ]; do
+    sleep 1
+done
+echo "Orbit UI starting"
+while :; do
+    /usr/bin/orbit-ui
+    sleep 1
+done
